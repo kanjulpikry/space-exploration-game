@@ -1,18 +1,25 @@
 // Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
 // (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
+// moves between four screens: title, play, paused and the end of the mission.
 //
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// ?seed=N fixes the mission's rolls (site yields, the storm's path). ?shot=start|play|end (or 1|2|3,
+// with &seed=N) stages that scene instead of running the loop, paints it twice and sets
+// window.__shotReady for a screenshot.
+import { BEST_KEY, MISSION, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import {
+  createWorld, EVENT_DELIVER, EVENT_DENIED, EVENT_DISCOVERY, EVENT_DOCK, EVENT_FUEL, EVENT_LOSE, EVENT_PING,
+  EVENT_SCAN, EVENT_SIGNAL, EVENT_STORM, EVENT_WARN, EVENT_WIN, OUTCOME_WIN,
+} from './world.js';
+import { ACTION_ANY, ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_SCAN, createInput } from './input.js';
+import { createRenderer } from './render.js';
+import { createAudio } from './audio.js';
 import { stageShot } from './shots.js';
 
 /** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
 const MAX_FRAME = 0.25;
+/** How long the end screen ignores presses, so a scan click at the last moment does not restart. */
+const END_GRACE = 0.9;
 
 const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
@@ -44,7 +51,7 @@ function runShot(name) {
   const scene = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(world, scene.screen, scene.best, scene.time);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -54,12 +61,16 @@ function runShot(name) {
 
 function runGame() {
   const input = createInput(canvas);
+  const audio = createAudio();
   let screen = SCREEN_TITLE;
   let best = readBest();
   let accumulator = 0;
   let last = performance.now();
+  let titleTime = 0;
+  let endTime = 0;
+  let pendingScan = false;
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
+  // Screen readers (and anyone watching the page's text) hear the screen changes and each finding.
   function announce(message) {
     status.textContent = message;
   }
@@ -67,66 +78,108 @@ function runGame() {
   function startGame() {
     world.reset();
     accumulator = 0;
+    pendingScan = false;
     screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+    announce(`Launched. Deliver ${MISSION.goal} units to Kanjul Station. Fuel 100.`);
   }
 
   function endGame() {
     screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
+    endTime = 0;
+    const state = world.state;
+    if (state.outcome === OUTCOME_WIN && state.score > best) {
+      best = state.score;
       saveBest(best);
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    announce(state.outcome === OUTCOME_WIN
+      ? `Contract complete. Grade ${state.grade}. Score ${state.score}.`
+      : `Mission failed. ${state.log[state.log.length - 1].text}`);
   }
 
   function handleActions() {
     const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
+    if (actions & ACTION_ANY) audio.unlock();
+    if (actions & ACTION_MUTE) announce(audio.toggleMute() ? 'Sound off.' : 'Sound on.');
+    if (screen === SCREEN_TITLE) {
+      if (actions & ACTION_CONFIRM) startGame();
+    } else if (screen === SCREEN_OVER) {
+      if (actions & ACTION_CONFIRM && endTime > END_GRACE) startGame();
+    } else if (screen === SCREEN_PLAY) {
+      if (actions & ACTION_PAUSE) {
+        screen = SCREEN_PAUSED;
+        audio.setThrust(false, false);
+        announce('Paused.');
+      } else if (actions & ACTION_SCAN) pendingScan = true;
+    } else if (screen === SCREEN_PAUSED && actions & (ACTION_PAUSE | ACTION_CONFIRM)) {
       screen = SCREEN_PLAY;
       announce('Playing.');
     }
   }
 
+  function react(events) {
+    const state = world.state;
+    if (events & EVENT_WIN) audio.win();
+    else if (events & EVENT_LOSE) audio.lose();
+    else if (events & EVENT_DELIVER) audio.deliver();
+    else if (events & EVENT_SIGNAL) audio.signal();
+    else if (events & EVENT_DISCOVERY) audio.discover();
+    else if (events & EVENT_FUEL) audio.fuel();
+    if (events & EVENT_SCAN) audio.scan();
+    if (events & EVENT_PING) audio.ping();
+    if (events & EVENT_DOCK) audio.dock();
+    if (events & EVENT_DENIED) audio.deny();
+    if (events & (EVENT_WARN | EVENT_STORM)) audio.warn();
+    if (events & (EVENT_DISCOVERY | EVENT_DELIVER | EVENT_WARN | EVENT_STORM | EVENT_SIGNAL | EVENT_DOCK) && state.log.length > 0) {
+      announce(state.log[state.log.length - 1].text);
+    } else if (events & EVENT_DENIED && state.message.timer > 0) announce(state.message.text);
+  }
+
   function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
+    const [ix, iy] = input.thrust();
+    const events = world.step(STEP, ix, iy, input.brake(), pendingScan);
+    pendingScan = false;
+    if (events) react(events);
+    const ship = world.state.ship;
+    audio.setThrust(ship.thrusting, ship.braking);
+    if (world.state.outcome) {
+      audio.setThrust(false, false);
+      endGame();
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    const elapsed = Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
     handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
+    if (screen === SCREEN_PLAY) {
+      accumulator += elapsed;
+      while (accumulator >= STEP && screen === SCREEN_PLAY) {
         step();
         accumulator -= STEP;
       }
     } else {
       accumulator = 0;
+      if (screen === SCREEN_TITLE) titleTime += elapsed;
+      if (screen === SCREEN_OVER) {
+        endTime += elapsed;
+        // the bursts and rings keep settling behind the panel
+        world.step(elapsed, 0, 0, false, false);
+      }
     }
-    renderer.draw(world.state, screen, best);
+    renderer.draw(world, screen, best, screen === SCREEN_TITLE ? titleTime : world.state.time + endTime);
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
+  // Leaving the tab pauses a running mission rather than letting the clock run unseen.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
+      audio.setThrust(false, false);
       announce('Paused.');
     }
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  announce('Starlight Salvage. Press Space or click to launch.');
   requestAnimationFrame(frame);
 }
 
